@@ -7,7 +7,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: mediastream:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Logistics & Compliance Hub · Scanner</title>
 <!--
-  Logistics & Compliance Hub · live barcode scanner (v1.7.0)
+  Logistics & Compliance Hub · live barcode scanner (v1.7.1: about 10 looks a second, shows the read time)
   - Opened by the dashboard's "Scan" button in a new tab. Reads one barcode with the live camera and hands it back
     to the dashboard tab that opened it, then closes. Stores nothing, sends nothing anywhere else (connect-src 'none').
   - The barcode reader is the file zxing-browser.min.js uploaded next to this page (no outside websites).
@@ -62,7 +62,7 @@
   var nonce = (q.get('n') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
   var label = (q.get('item') || '').slice(0, 80);
   var $ = function (id) { return document.getElementById(id); };
-  var vid = $('vid'), msg = $('msg'), stream = null, track = null, timers = [], done = false, controls = null, loopOn = false, torchOn = false;
+  var t0 = 0, vid = $('vid'), msg = $('msg'), stream = null, track = null, timers = [], done = false, controls = null, loopOn = false, torchOn = false;
   if (label) $('item').textContent = label;
 
   function reply(kind, value) {                 // hand the result back to the dashboard tab that opened this one
@@ -78,13 +78,14 @@
   }
   function finish(kind, value) {
     if (done) return; done = true; stopCam();
+    var secs = t0 ? ' (read in ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s)' : '';
     if (kind === 'code') { $('frame').classList.add('hit'); try { navigator.vibrate && navigator.vibrate(80); } catch (e) {} }
     var sent = reply(kind, value);
-    if (sent) { msg.innerHTML = kind === 'code' ? '✅ Got it. Going back to your list…' : 'Going back to your list…'; setTimeout(function () { window.close(); }, 500);
+    if (sent) { msg.innerHTML = kind === 'code' ? '✅ Got it' + secs + '. Going back to your list…' : 'Going back to your list…'; setTimeout(function () { window.close(); }, 500);
       setTimeout(function () { msg.innerHTML = (kind === 'code' ? '✅ Sent to your list. ' : '') + 'You can close this tab and go back to the dashboard.'; }, 1500); return; }
     // the dashboard tab can't be reached (some phones drop the link between tabs): show the code to copy
     if (kind === 'code') {
-      msg.innerHTML = '✅ Read: copy it, go back to the dashboard tab and paste it into the serial box.';
+      msg.innerHTML = '✅ Read' + secs + ': copy it, go back to the dashboard tab and paste it into the serial box.';
       $('code').textContent = value; $('code').classList.remove('hidden'); $('manualRow').classList.remove('hidden');
     } else msg.textContent = 'Close this tab and go back to the dashboard to type the serial.';
   }
@@ -117,7 +118,7 @@
         stream = s; track = s.getVideoTracks()[0]; vid.srcObject = s; return vid.play();
       })
       .then(function () {
-        msg.textContent = 'Point the camera at the barcode. It reads on its own.'; torchCheck(); startTimers();
+        msg.textContent = 'Point the camera at the barcode. It reads on its own.'; t0 = Date.now(); torchCheck(); startTimers();
         var useNative = false;
         try { useNative = 'BarcodeDetector' in window; } catch (e) {}
         if (useNative) {
@@ -135,7 +136,13 @@
   function zx() {                               // everyone else (iPhone): the bundled reader, scanning the live video
     if (!window.ZXingBrowser) { msg.innerHTML = '<b>The barcode reader didn’t load.</b> Tap Type it instead.'; return; }
     try {
-      var reader = new window.ZXingBrowser.BrowserMultiFormatReader();
+      // v1.7.1: look about 10 times a second (the library's default is twice a second), for the barcode types on equipment labels
+      var Z = window.ZXingBrowser, hints = null;
+      try {
+        if (Z.DecodeHintType && Z.BarcodeFormat) { var B = Z.BarcodeFormat; hints = new Map();
+          hints.set(Z.DecodeHintType.POSSIBLE_FORMATS, [B.CODE_128, B.CODE_39, B.CODE_93, B.CODABAR, B.ITF, B.EAN_13, B.EAN_8, B.UPC_A, B.UPC_E, B.QR_CODE, B.DATA_MATRIX, B.PDF_417].filter(function (x) { return x !== undefined; })); }
+      } catch (e) { hints = null; }
+      var reader = new Z.BrowserMultiFormatReader(hints || undefined, {delayBetweenScanAttempts: 100, delayBetweenScanSuccess: 300});
       reader.decodeFromVideoElement(vid, function (res) { if (res && !done) finish('code', res.getText ? res.getText() : String(res.text || res)); })
         .then(function (c) { controls = c; if (done) c.stop(); }).catch(function () {});
     } catch (e) { msg.innerHTML = '<b>The barcode reader couldn’t start.</b> Tap Type it instead.'; }
