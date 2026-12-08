@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: mediastream:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Logistics & Compliance Hub · Scanner</title>
+<!--
+  Logistics & Compliance Hub · live barcode scanner (v1.7.0)
+  - Opened by the dashboard's "Scan" button in a new tab. Reads one barcode with the live camera and hands it back
+    to the dashboard tab that opened it, then closes. Stores nothing, sends nothing anywhere else (connect-src 'none').
+  - The barcode reader is the file zxing-browser.min.js uploaded next to this page (no outside websites).
+  - Timings: tips + flashlight at 5 s, "type it instead" prompt at 15 s, camera off and back at 30 s.
+-->
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #05070d; color: #e8eef8; font: 16px/1.4 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; }
+  .wrap { min-height: 100%; display: flex; flex-direction: column; align-items: center; padding: 14px 14px max(14px, env(safe-area-inset-bottom)); gap: 12px; }
+  h1 { font-size: 17px; margin: 4px 0 0; color: #7fd8ff; text-align: center; }
+  .item { font-size: 14px; color: #9fb0c8; text-align: center; margin-top: -6px; }
+  .cam { position: relative; width: 100%; max-width: 560px; aspect-ratio: 3 / 4; max-height: 62vh; background: #000; border-radius: 14px; overflow: hidden; border: 1px solid #1f3550; }
+  video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .frame { position: absolute; left: 8%; right: 8%; top: 32%; bottom: 32%; border: 3px solid rgba(127, 216, 255, .9); border-radius: 10px; box-shadow: 0 0 0 999px rgba(0, 0, 0, .35); }
+  .frame.hit { border-color: #4ade80; }
+  .line { position: absolute; left: 4%; right: 4%; top: 50%; height: 2px; background: rgba(255, 90, 90, .85); animation: sweep 1.6s ease-in-out infinite; }
+  @keyframes sweep { 0%, 100% { transform: translateY(-38%); } 50% { transform: translateY(38%); } }
+  .msg { min-height: 48px; text-align: center; font-size: 15px; max-width: 560px; }
+  .msg b { color: #f6c768; }
+  .tip { background: #1a2333; border: 1px solid #2c3f5c; border-radius: 10px; padding: 10px 12px; font-size: 14px; max-width: 560px; display: none; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; width: 100%; max-width: 560px; }
+  button { font: inherit; border-radius: 10px; border: 1px solid #2c3f5c; background: #142033; color: #e8eef8; padding: 12px 16px; min-height: 48px; cursor: pointer; flex: 1 1 auto; }
+  button.primary { background: #0ea5d7; border-color: #0ea5d7; color: #00131f; font-weight: 700; }
+  button.big { font-size: 17px; padding: 14px 18px; }
+  button.warn { background: #3b2a0a; border-color: #a16207; color: #fde68a; }
+  .hidden { display: none !important; }
+  .code { font: 700 22px/1.3 ui-monospace, Menlo, Consolas, monospace; background: #0b1424; border: 1px solid #2c3f5c; border-radius: 10px; padding: 12px 14px; word-break: break-all; text-align: center; width: 100%; max-width: 560px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Scan the barcode</h1>
+  <div class="item" id="item"></div>
+  <div class="cam" id="cam"><video id="vid" playsinline muted autoplay></video><div class="frame" id="frame"></div><div class="line" id="line"></div></div>
+  <div class="msg" id="msg">Starting the camera…</div>
+  <div class="tip" id="tip">💡 Hold the phone <b>4–8 inches</b> away so the barcode fills the box. Tilt it a little if there’s glare. Use the flashlight if it’s dim.</div>
+  <div class="row">
+    <button id="torch" class="hidden">🔦 Flashlight</button>
+    <button id="type" class="big">⌨️ Type it instead</button>
+  </div>
+  <div class="row"><button id="nobar" class="warn">This item has no barcode</button></div>
+  <div class="code hidden" id="code"></div>
+  <div class="row hidden" id="manualRow"><button id="copy" class="primary big">Copy</button></div>
+</div>
+<script src="zxing-browser.min.js"></script>
+<script>
+(function () {
+  'use strict';
+  var T_TIP = 5000, T_PROMPT = 15000, T_STOP = 30000;          // Patrick's timings (5/15/30 seconds)
+  var q = new URLSearchParams(location.search);
+  var nonce = (q.get('n') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+  var label = (q.get('item') || '').slice(0, 80);
+  var $ = function (id) { return document.getElementById(id); };
+  var vid = $('vid'), msg = $('msg'), stream = null, track = null, timers = [], done = false, controls = null, loopOn = false, torchOn = false;
+  if (label) $('item').textContent = label;
+
+  function reply(kind, value) {                 // hand the result back to the dashboard tab that opened this one
+    var sent = false;
+    try { if (window.opener && !window.opener.closed) { window.opener.postMessage({lcScan: 1, n: nonce, kind: kind, code: value || ''}, '*'); sent = true; } } catch (e) {}
+    return sent;
+  }
+  function stopCam() {
+    loopOn = false; timers.forEach(clearTimeout); timers = [];
+    try { controls && controls.stop(); } catch (e) {}
+    try { stream && stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    $('line').classList.add('hidden');
+  }
+  function finish(kind, value) {
+    if (done) return; done = true; stopCam();
+    if (kind === 'code') { $('frame').classList.add('hit'); try { navigator.vibrate && navigator.vibrate(80); } catch (e) {} }
+    var sent = reply(kind, value);
+    if (sent) { msg.innerHTML = kind === 'code' ? '✅ Got it. Going back to your list…' : 'Going back to your list…'; setTimeout(function () { window.close(); }, 500);
+      setTimeout(function () { msg.innerHTML = (kind === 'code' ? '✅ Sent to your list. ' : '') + 'You can close this tab and go back to the dashboard.'; }, 1500); return; }
+    // the dashboard tab can't be reached (some phones drop the link between tabs): show the code to copy
+    if (kind === 'code') {
+      msg.innerHTML = '✅ Read: copy it, go back to the dashboard tab and paste it into the serial box.';
+      $('code').textContent = value; $('code').classList.remove('hidden'); $('manualRow').classList.remove('hidden');
+    } else msg.textContent = 'Close this tab and go back to the dashboard to type the serial.';
+  }
+  $('type').onclick = function () { finish('type'); };
+  $('nobar').onclick = function () { finish('nobarcode'); };
+  $('copy').onclick = function () { var t = $('code').textContent; try { navigator.clipboard.writeText(t).then(function () { $('copy').textContent = 'Copied ✓'; }); } catch (e) {} };
+  $('torch').onclick = function () { if (!track) return; torchOn = !torchOn; track.applyConstraints({advanced: [{torch: torchOn}]}).catch(function () {}); $('torch').textContent = torchOn ? '🔦 Flashlight off' : '🔦 Flashlight'; };
+
+  function startTimers() {
+    timers.push(setTimeout(function () { if (done) return; $('tip').style.display = 'block'; msg.textContent = 'Still looking…'; }, T_TIP));
+    timers.push(setTimeout(function () { if (done) return; msg.innerHTML = '<b>Having trouble?</b> Tap <b>Type it instead</b>, or keep holding steady.'; $('type').classList.add('primary'); }, T_PROMPT));
+    timers.push(setTimeout(function () { if (done) return; finish('timeout'); }, T_STOP));
+  }
+  function torchCheck() {
+    try { var c = track && track.getCapabilities && track.getCapabilities(); if (c && c.torch) $('torch').classList.remove('hidden'); } catch (e) {}
+  }
+  function nativeLoop(det) {                    // phones with a built-in barcode reader (most Android)
+    loopOn = true;
+    var tick = function () {
+      if (!loopOn || done) return;
+      det.detect(vid).then(function (r) { var v = r && r[0] && r[0].rawValue; if (v) finish('code', v); else setTimeout(tick, 120); })
+        .catch(function () { setTimeout(tick, 250); });
+    };
+    tick();
+  }
+  function start() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { msg.innerHTML = '<b>This browser can’t use the camera.</b> Tap Type it instead.'; return; }
+    navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: 'environment'}, width: {ideal: 1920}, height: {ideal: 1080}, focusMode: 'continuous'}, audio: false})
+      .then(function (s) {
+        stream = s; track = s.getVideoTracks()[0]; vid.srcObject = s; return vid.play();
+      })
+      .then(function () {
+        msg.textContent = 'Point the camera at the barcode. It reads on its own.'; torchCheck(); startTimers();
+        var useNative = false;
+        try { useNative = 'BarcodeDetector' in window; } catch (e) {}
+        if (useNative) {
+          window.BarcodeDetector.getSupportedFormats().then(function (f) {
+            if (f && f.length) nativeLoop(new window.BarcodeDetector({formats: f})); else zx();
+          }).catch(zx);
+        } else zx();
+      })
+      .catch(function (e) {
+        msg.innerHTML = e && e.name === 'NotAllowedError'
+          ? '<b>Camera permission was blocked.</b> Allow the camera for this page in your browser settings, or tap Type it instead.'
+          : '<b>The camera couldn’t start.</b> Tap Type it instead.';
+      });
+  }
+  function zx() {                               // everyone else (iPhone): the bundled reader, scanning the live video
+    if (!window.ZXingBrowser) { msg.innerHTML = '<b>The barcode reader didn’t load.</b> Tap Type it instead.'; return; }
+    try {
+      var reader = new window.ZXingBrowser.BrowserMultiFormatReader();
+      reader.decodeFromVideoElement(vid, function (res) { if (res && !done) finish('code', res.getText ? res.getText() : String(res.text || res)); })
+        .then(function (c) { controls = c; if (done) c.stop(); }).catch(function () {});
+    } catch (e) { msg.innerHTML = '<b>The barcode reader couldn’t start.</b> Tap Type it instead.'; }
+  }
+  window.addEventListener('pagehide', stopCam);
+  start();
+})();
+</script>
+</body>
+</html>
